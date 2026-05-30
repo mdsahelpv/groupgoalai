@@ -1,0 +1,254 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "22"
+  PYTHON_VERSION: "3.12"
+  DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/groupgoalai_test"
+
+jobs:
+  # ─── Lint & TypeCheck ──────────────────────────────────────────
+  lint:
+    name: Lint & TypeCheck
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+          cache-dependency-path: |
+            backend/package-lock.json
+            web/package-lock.json
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Lint backend
+        working-directory: backend
+        run: npm run lint
+
+      - name: Lint web
+        working-directory: web
+        run: npm run lint
+
+      - name: TypeCheck backend
+        working-directory: backend
+        run: npm run typecheck
+
+      - name: TypeCheck web
+        working-directory: web
+        run: npm run typecheck
+
+      - name: Prisma validate
+        working-directory: backend
+        run: npx prisma validate
+
+  # ─── Backend Tests ─────────────────────────────────────────────
+  backend-test:
+    name: Backend Tests
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: groupgoalai_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready -U postgres
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Generate Prisma client
+        working-directory: backend
+        run: npx prisma generate
+
+      - name: Run migrations
+        working-directory: backend
+        run: npx prisma migrate deploy
+        env:
+          DATABASE_URL: ${{ env.DATABASE_URL }}
+
+      - name: Run unit tests
+        working-directory: backend
+        run: npm run test:unit
+        env:
+          DATABASE_URL: ${{ env.DATABASE_URL }}
+          REDIS_URL: redis://localhost:6379
+
+      - name: Run integration tests
+        working-directory: backend
+        run: npm run test:integration
+        env:
+          DATABASE_URL: ${{ env.DATABASE_URL }}
+          REDIS_URL: redis://localhost:6379
+
+  # ─── Web Tests ─────────────────────────────────────────────────
+  web-test:
+    name: Web Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Run unit tests
+        working-directory: web
+        run: npm run test:unit
+
+      - name: Build web app
+        working-directory: web
+        run: npm run build
+        env:
+          NEXT_PUBLIC_API_URL: https://api.staging.groupgoalai.app
+
+  # ─── ML Pipeline Tests ─────────────────────────────────────────
+  ml-test:
+    name: ML Pipeline Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+          cache-dependency-path: backend-ml/requirements.txt
+
+      - name: Install dependencies
+        working-directory: backend-ml
+        run: pip install -r requirements.txt
+
+      - name: Run tests
+        working-directory: backend-ml
+        run: python -m pytest tests/ -v --cov=src
+
+  # ─── Security Scan ─────────────────────────────────────────────
+  security:
+    name: Security Scan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: npm audit (backend)
+        working-directory: backend
+        run: npm audit --audit-level=high
+        continue-on-error: true
+
+      - name: npm audit (web)
+        working-directory: web
+        run: npm audit --audit-level=high
+        continue-on-error: true
+
+      - name: Trivy scan (backend)
+        uses: aquasecurity/trivy-action@v1
+        with:
+          scan-type: "fs"
+          scan-ref: "backend"
+          severity: "HIGH,CRITICAL"
+          format: "sarif"
+          output: "trivy-backend.sarif"
+
+      - name: Trivy scan (web)
+        uses: aquasecurity/trivy-action@v1
+        with:
+          scan-type: "fs"
+          scan-ref: "web"
+          severity: "HIGH,CRITICAL"
+          format: "sarif"
+          output: "trivy-web.sarif"
+
+      - name: Upload Trivy results
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-backend.sarif
+
+  # ─── Docker Build Test ─────────────────────────────────────────
+  docker:
+    name: Docker Build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build API Docker image
+        run: docker build -t groupgoalai-api ./backend
+
+      - name: Build Web Docker image
+        run: docker build -t groupgoalai-web ./web
+
+      - name: Build ML Docker image
+        run: docker build -t groupgoalai-ml ./backend-ml
+
+  # ─── Status Check ──────────────────────────────────────────────
+  status:
+    name: CI Status
+    if: always()
+    needs: [lint, backend-test, web-test, ml-test, security, docker]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check all jobs passed
+        run: |
+          if [[ "${{ needs.lint.result }}" != "success" ]] || \
+             [[ "${{ needs.backend-test.result }}" != "success" ]] || \
+             [[ "${{ needs.web-test.result }}" != "success" ]] || \
+             [[ "${{ needs.ml-test.result }}" != "success" ]] || \
+             [[ "${{ needs.security.result }}" != "success" ]] && [[ "${{ needs.security.result }}" != "cancelled" ]] || \
+             [[ "${{ needs.docker.result }}" != "success" ]]; then
+            echo "❌ Some checks failed"
+            exit 1
+          fi
+          echo "✅ All checks passed"

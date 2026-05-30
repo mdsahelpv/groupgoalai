@@ -1,0 +1,143 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-1
+  ECR_API_REPO: groupgoalai-api
+  ECR_WEB_REPO: groupgoalai-web
+
+jobs:
+  quality:
+    name: Quality Checks
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        workspace: [backend, web]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22", cache: "npm", cache-dependency-path: "${{ matrix.workspace }}/package-lock.json" }
+      - run: npm ci
+        working-directory: ${{ matrix.workspace }}
+      - run: npm run typecheck
+        working-directory: ${{ matrix.workspace }}
+      - run: npm run lint
+        working-directory: ${{ matrix.workspace }}
+      - run: npm test
+        working-directory: ${{ matrix.workspace }}
+
+  build:
+    name: Build & Push Docker Images
+    needs: quality
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      matrix:
+        service:
+          - name: api
+            dockerfile: backend/Dockerfile
+            context: backend
+            ecr_repo: groupgoalai-api
+          - name: web
+            dockerfile: web/Dockerfile
+            context: web
+            ecr_repo: groupgoalai-web
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/github-actions-role
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.login-ecr.outputs.registry }}/${{ matrix.service.ecr_repo }}
+          tags: |
+            type=ref,event=branch
+            type=sha,format=short
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+      - name: Build & Push
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ matrix.service.context }}
+          file: ${{ matrix.service.dockerfile }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  migrate:
+    name: Database Migration
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "22", cache: "npm", cache-dependency-path: backend/package-lock.json }
+      - run: npm ci
+        working-directory: backend
+      - run: npx prisma migrate deploy
+        working-directory: backend
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+
+  deploy:
+    name: Deploy to AWS ECS
+    needs: [build, migrate]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    environment: production
+    strategy:
+      matrix:
+        service:
+          - name: api
+            cluster: groupgoalai-production
+            service: api-production
+          - name: web
+            cluster: groupgoalai-production
+            service: web-production
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/github-actions-role
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Update ECS Service
+        run: |
+          aws ecs update-service \
+            --cluster ${{ matrix.service.cluster }} \
+            --service ${{ matrix.service.service }} \
+            --force-new-deployment \
+            --region ${{ env.AWS_REGION }}
+      - name: Wait for stable deployment
+        run: |
+          aws ecs wait services-stable \
+            --cluster ${{ matrix.service.cluster }} \
+            --services ${{ matrix.service.service }} \
+            --region ${{ env.AWS_REGION }}
+      - name: Notify Sentry release
+        if: matrix.service.name == 'api'
+        run: |
+          curl -s https://sentry.io/api/0/organizations/${{ secrets.SENTRY_ORG }}/releases/ \
+            -H "Authorization: Bearer ${{ secrets.SENTRY_AUTH_TOKEN }}" \
+            -X POST \
+            -d '{"version":"${{ github.sha }}","refs":[{"repository":"${{ github.repository }}","commit":"${{ github.sha }}"}]}'

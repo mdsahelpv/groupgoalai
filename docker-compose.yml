@@ -1,0 +1,207 @@
+name: groupgoalai
+
+services:
+  # ─── Database ─────────────────────────────────────
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: groupgoalai-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: groupgoalai
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker-init:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d groupgoalai"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: "2g"
+        reservations:
+          cpus: "0.5"
+          memory: "512m"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ─── Cache ───────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: groupgoalai-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: "512m"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ─── Backend API ─────────────────────────────────
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: groupgoalai-api
+    restart: unless-stopped
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-postgres}@postgres:5432/groupgoalai?connection_limit=10
+      REDIS_URL: redis://redis:6379
+      PORT: ${PORT:-3001}
+      JWT_SECRET: ${JWT_SECRET:-groupgoalai-dev-jwt-secret-at-least-32-chars!!}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-groupgoalai-dev-refresh-secret-32-chars-min!!}
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_MODEL: llama3.2:1b
+    env_file:
+      - ./backend/.env
+    ports:
+      - "${PORT:-3001}:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: "512m"
+        reservations:
+          cpus: "0.25"
+          memory: "256m"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ─── Local LLM (Ollama — free, runs on CPU) ───────
+  ollama:
+    image: ollama/ollama:latest
+    container_name: groupgoalai-ollama
+    restart: unless-stopped
+    ports:
+      - "${OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "--version"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: "4"
+          memory: "4g"
+        reservations:
+          cpus: "1"
+          memory: "1g"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ─── ML Pipeline ─────────────────────────────────
+  ml:
+    build:
+      context: ./backend-ml
+      dockerfile: Dockerfile
+    container_name: groupgoalai-ml
+    restart: unless-stopped
+    environment:
+      MODEL_PATH: ${MODEL_PATH:-/models/llama-3-8b-q4.gguf}
+      REDIS_URL: redis://redis:6379
+    ports:
+      - "${ML_PORT:-8000}:8000"
+    volumes:
+      - mlmodels:/models
+    depends_on:
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "4"
+          memory: "8g"
+        reservations:
+          cpus: "1"
+          memory: "2g"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    profiles:
+      - ml
+      - all
+
+  # ─── Web App ──────────────────────────────────────
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    container_name: groupgoalai-web
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:${PORT:-3001}
+      NODE_ENV: ${NODE_ENV:-production}
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    depends_on:
+      api:
+        condition: service_started
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: "256m"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  pgdata:
+    name: groupgoalai_pgdata
+  redisdata:
+    name: groupgoalai_redisdata
+  mlmodels:
+    name: groupgoalai_mlmodels
+  ollama:
+    name: groupgoalai_ollama

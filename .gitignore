@@ -1,0 +1,64 @@
+# OS
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# IDE
+.idea/
+.vscode/
+*.iml
+*.sublime-project
+*.sublime-workspace
+
+# Node
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-store/
+.yarn/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+*.egg
+dist/
+build/
+
+# Next.js
+.next/
+out/
+
+# Backend build
+backend/dist/
+
+# Next.js build
+.next/
+out/
+web/.next/
+
+# Environment
+.env
+.env.local
+.env.*.local
+.env.production
+
+# AWS
+terraform/.terraform/
+terraform/*.tfstate
+terraform/*.tfstate.backup
+
+# Docker
+docker-compose.override.yml
+
+# Logs
+logs/
+*.log
+backend-out.log

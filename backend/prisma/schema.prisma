@@ -1,0 +1,268 @@
+// ─── GroupGoalAI — Prisma Schema ───────────────────────────────────
+// Engine: PostgreSQL 16+ with pgvector extension
+// Generator: Prisma Client
+// ────────────────────────────────────────────────────────────────────
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions", "fullTextSearchPostgres"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [vector]
+  relationMode = "foreignKeys"
+}
+
+// ─── User ─────────────────────────────────────────────────────────
+model User {
+  id              String    @id @default(uuid()) @db.Uuid
+  phone           String    @unique @db.VarChar(20)
+  displayName     String?   @map("display_name") @db.VarChar(100)
+  email           String?   @db.VarChar(255)
+  avatarUrl       String?   @map("avatar_url") @db.Text
+  role            String    @default("member") @db.VarChar(20)
+  timezone        String    @default("UTC") @db.VarChar(50)
+  toneProfileId   String?   @map("tone_profile_id") @db.Uuid
+  preferences     Json      @default("{\"nudge_schedule\":\"default\",\"quiet_hours_start\":\"22:00\",\"quiet_hours_end\":\"08:00\",\"max_daily_nudges\":3,\"notification_channels\":[\"push\",\"whatsapp\"]}")
+  platformIds     Json      @default("{}") @map("platform_ids")
+  plan            String    @default("free") @db.VarChar(20)
+  consentOptIn    Boolean   @default(false) @map("consent_opt_in")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  lastActiveAt    DateTime  @default(now()) @map("last_active_at")
+  deletedAt       DateTime? @map("deleted_at")
+
+  // Relations
+  toneProfile        ToneProfile?        @relation("UserToneProfile", fields: [toneProfileId], references: [id], onDelete: SetNull)
+  createdGroups      Group[]              @relation("GroupCreator")
+  createdGoals       Goal[]               @relation("GoalCreator")
+  assignedTasks      Task[]               @relation("TaskAssignee")
+  groupMemberships   GroupMember[]
+  nudgesReceived     Nudge[]              @relation("NudgeRecipient")
+
+  @@index([lastActiveAt])
+  @@index([phone, deletedAt])
+  @@map("users")
+}
+
+// ─── Group ────────────────────────────────────────────────────────
+model Group {
+  id               String   @id @default(uuid()) @db.Uuid
+  platformGroupId  String   @map("platform_group_id") @db.VarChar(255)
+  platform         String   @db.VarChar(20)
+  displayName      String   @map("display_name") @db.VarChar(255)
+  language         String   @default("en") @db.VarChar(10)
+  toneProfileId    String?  @map("tone_profile_id") @db.Uuid
+  creatorId        String?  @map("creator_id") @db.Uuid
+  memberCount      Int      @default(0) @map("member_count")
+  goalCount        Int      @default(0) @map("goal_count")
+  settings         Json     @default("{\"nudge_rules\":{\"frequency\":\"daily\",\"channel\":\"dm\"},\"quiet_hours\":{\"start\":\"22:00\",\"end\":\"08:00\"}}")
+  createdAt        DateTime @default(now()) @map("created_at")
+  lastActiveAt     DateTime @default(now()) @map("last_active_at")
+
+  // Relations
+  toneProfile  ToneProfile?   @relation("GroupToneProfile", fields: [toneProfileId], references: [id], onDelete: SetNull)
+  creator      User?          @relation("GroupCreator", fields: [creatorId], references: [id], onDelete: SetNull)
+  members      GroupMember[]
+  goals        Goal[]
+
+  @@unique([platformGroupId, platform], name: "uq_group_platform")
+  @@index([lastActiveAt])
+  @@index([platform])
+  @@map("groups")
+}
+
+// ─── Group Member ─────────────────────────────────────────────────
+model GroupMember {
+  groupId       String   @map("group_id") @db.Uuid
+  userId        String   @map("user_id") @db.Uuid
+  role          String   @default("member") @db.VarChar(20)
+  responseRate  Float    @default(1.0) @map("response_rate") @db.Real
+  joinedAt      DateTime @default(now()) @map("joined_at")
+  lastActiveAt  DateTime @default(now()) @map("last_active_at")
+
+  // Relations
+  group Group @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([groupId, userId])
+  @@index([userId])
+  @@map("group_members")
+}
+
+// ─── Goal ─────────────────────────────────────────────────────────
+model Goal {
+  id                 String    @id @default(uuid()) @db.Uuid
+  groupId            String    @map("group_id") @db.Uuid
+  creatorId          String?   @map("creator_id") @db.Uuid
+  title              String    @db.VarChar(255)
+  description        String?   @db.Text
+  deadline           DateTime? @db.Timestamptz
+  priority           String    @default("medium") @db.VarChar(10)
+  goalType           String    @default("custom") @map("goal_type") @db.VarChar(20)
+  stateMachineId     String?   @map("state_machine_id") @db.Uuid
+  status             String    @default("active") @db.VarChar(20)
+  completionCriteria Json      @default("{}") @map("completion_criteria")
+  progress           Float     @default(0.0) @db.Real
+  createdAt          DateTime  @default(now()) @map("created_at")
+  completedAt        DateTime? @map("completed_at")
+
+  // Relations
+  group        Group                  @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  creator      User?                  @relation("GoalCreator", fields: [creatorId], references: [id], onDelete: SetNull)
+  stateMachine StateMachineInstance?
+  tasks        Task[]
+  nudges       Nudge[]
+
+  @@index([groupId, status])
+  @@index([creatorId])
+  @@index([deadline, status])
+  @@index([priority])
+  @@map("goals")
+}
+
+// ─── Task ─────────────────────────────────────────────────────────
+model Task {
+  id             String    @id @default(uuid()) @db.Uuid
+  goalId         String    @map("goal_id") @db.Uuid
+  assigneeId     String?   @map("assignee_id") @db.Uuid
+  title          String    @db.VarChar(255)
+  description    String?   @db.Text
+  priority       String    @default("medium") @db.VarChar(10)
+  status         String    @default("pending") @db.VarChar(20)
+  dependsOn      String[]  @map("depends_on") @db.Uuid
+  integration    Json?     @db.JsonB
+  sortOrder      Int       @default(0) @map("sort_order")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  completedAt    DateTime? @map("completed_at")
+
+  // Relations
+  goal     Goal              @relation(fields: [goalId], references: [id], onDelete: Cascade)
+  assignee User?             @relation("TaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+  logs     IntegrationLog[]
+
+  @@index([goalId, sortOrder])
+  @@index([assigneeId, status])
+  @@index([status])
+  @@map("tasks")
+}
+
+// ─── Tone Profile ─────────────────────────────────────────────────
+model ToneProfile {
+  id             String   @id @default(uuid()) @db.Uuid
+  targetType     String   @map("target_type") @db.VarChar(10)
+  targetId       String   @map("target_id") @db.Uuid
+  formality      Float    @default(0.5) @db.Real
+  enthusiasm     Float    @default(0.5) @db.Real
+  directness     Float    @default(0.5) @db.Real
+  humor          Float    @default(0.5) @db.Real
+  emojiFrequency Float    @default(0.5) @map("emoji_frequency") @db.Real
+  slangTerms     String[] @default([]) @map("slang_terms")
+  commonPhrases  String[] @default([]) @map("common_phrases")
+  sampleCount    Int      @default(0) @map("sample_count")
+  lastUpdated    DateTime @default(now()) @map("last_updated")
+
+  // Relations (polymorphic — either User or Group)
+  users User[] @relation("UserToneProfile")
+  groups Group[] @relation("GroupToneProfile")
+
+  @@unique([targetType, targetId])
+  @@map("tone_profiles")
+}
+
+// ─── Conversation Memory ─────────────────────────────────────────
+model ConversationMemory {
+  id          String   @id @default(uuid()) @db.Uuid
+  targetType  String   @map("target_type") @db.VarChar(10)
+  targetId    String   @map("target_id") @db.Uuid
+  messageHash String   @map("message_hash") @db.VarChar(64)
+  role        String   @db.VarChar(10)
+  content     String?  @db.Text
+  metadata    Json     @default("{}")
+  createdAt   DateTime @default(now()) @map("created_at")
+  ttl         DateTime @default(now()) @map("ttl")
+
+  @@unique([targetType, targetId, messageHash], name: "uq_memory_dedup")
+  @@index([ttl])
+  @@map("conversation_memories")
+}
+
+// ─── Nudge ────────────────────────────────────────────────────────
+model Nudge {
+  id              String    @id @default(uuid()) @db.Uuid
+  goalId          String    @map("goal_id") @db.Uuid
+  recipientId     String    @map("recipient_id") @db.Uuid
+  nudgeType       String    @map("nudge_type") @db.VarChar(30)
+  channel         String    @db.VarChar(10)
+  content         String    @db.Text
+  status          String    @default("scheduled") @db.VarChar(20)
+  effectiveness   Float?    @db.Real
+  platformMsgId   String?   @map("platform_msg_id") @db.VarChar(255)
+  createdAt       DateTime  @default(now()) @map("created_at")
+  sentAt          DateTime? @map("sent_at")
+  readAt          DateTime? @map("read_at")
+  clickedAt       DateTime? @map("clicked_at")
+
+  // Relations
+  goal     Goal @relation(fields: [goalId], references: [id], onDelete: Cascade)
+  recipient User @relation("NudgeRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+
+  @@index([recipientId, status])
+  @@index([goalId])
+  @@index([status, sentAt])
+  @@map("nudges")
+}
+
+// ─── State Machine Instance ──────────────────────────────────────
+model StateMachineInstance {
+  id                String   @id @default(uuid()) @db.Uuid
+  goalId            String   @unique @map("goal_id") @db.Uuid
+  stateDefinitionId String   @map("state_definition_id") @db.Uuid
+  currentState      String   @default("created") @map("current_state") @db.VarChar(30)
+  transitions       Json[]   @default([])
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @default(now()) @map("updated_at")
+
+  // Relations
+  goal            Goal              @relation(fields: [goalId], references: [id], onDelete: Cascade)
+  stateDefinition StateDefinition   @relation(fields: [stateDefinitionId], references: [id])
+
+  @@index([currentState])
+  @@map("state_machine_instances")
+}
+
+// ─── State Definition ────────────────────────────────────────────
+model StateDefinition {
+  id        String   @id @default(uuid()) @db.Uuid
+  goalType  String   @unique @map("goal_type") @db.VarChar(20)
+  states    Json[]
+  createdAt DateTime @default(now()) @map("created_at")
+
+  // Relations
+  instances StateMachineInstance[]
+
+  @@map("state_definitions")
+}
+
+// ─── Integration Log ─────────────────────────────────────────────
+model IntegrationLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  taskId     String   @map("task_id") @db.Uuid
+  provider   String   @db.VarChar(50)
+  action     String   @db.VarChar(20)
+  request    Json
+  response   Json?
+  status     String   @default("pending") @db.VarChar(20)
+  latencyMs  Int?     @map("latency_ms")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  // Relations
+  task Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId])
+  @@index([status])
+  @@map("integration_logs")
+}
+
+
